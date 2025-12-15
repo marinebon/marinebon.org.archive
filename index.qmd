@@ -1,0 +1,187 @@
+---
+title: "MarineBON Archive Links"
+format: html
+---
+
+```{r}
+#| label: setup
+#| message: false
+#| warning: false
+
+librarian::shelf(
+  archiveRetriever,
+  dplyr,
+  glue,
+  here,
+  readr,
+  stringr,
+  DT,
+  here
+)
+
+# Create data directory if it doesn't exist
+dir.create(here("data"), showWarnings = FALSE, recursive = TRUE)
+
+# Define CSV filenames
+home_csv <- here("data", "marinebon_home_links.csv")
+all_csv <- here("data", "marinebon_all_links.csv")
+```
+
+## Retrieve Latest Archive
+
+```{r}
+#| label: get-archive-urls
+
+url <- "marinebon.org"
+home_last <- "http://web.archive.org/web/20250923145827/https://marinebon.org/"
+
+if (!exists("home_last"))  {
+  date_beg <- "2025-01-01"
+  date_end <- "2025-12-14"
+
+  # wierdly, sometimes this fails
+  home_urls <- retrieve_urls(
+    homepage = glue("www.{url}"),
+    startDate = date_beg,
+    endDate = date_end
+  )
+  home_last <- home_urls[length(home_urls)]
+}
+```
+
+Latest archive URL: `r home_last`
+
+## Extract Links from Home Page
+
+```{r}
+#| label: get-home-links
+
+if (!file.exists(home_csv)) {
+  d_home <- retrieve_links(ArchiveUrls = home_last, filter = FALSE) |>
+    mutate(
+      is_mb = str_detect(links, url),
+      mb_url = ifelse(is_mb, str_replace(links, baseUrl, ""), NA_character_),
+      other_url = ifelse(
+        !is_mb,
+        str_replace(links, "http://web.archive.org/web/[0-9]+/", ""),
+        NA_character_
+      )
+    )
+  write_csv(d_home, home_csv)
+} else {
+  d_home <- read_csv(home_csv, show_col_types = F)
+}
+
+DT::datatable(
+  d_home,
+  extensions = 'Buttons',
+  options = list(
+    dom = 'Bfrtip',
+    buttons = list(
+      list(
+        extend = 'csv',
+        filename = 'marinebon_home_links'
+      )
+    ),
+    pageLength = 25,
+    scrollX = TRUE
+  ),
+  filter = 'top',
+  rownames = FALSE,
+  caption = "Links from MarineBON.org home page"
+)
+```
+
+## Iterate through website pages
+
+```{r}
+#| label: get-all-links
+
+if (!file.exists(all_csv)) {
+
+  d_home_mb <- d_home |>
+    filter(is_mb) |>
+    distinct(mb_url, .keep_all = TRUE)
+
+  # Initialize list to store all links
+  all_links_list <- list()
+
+  # Add home page links
+  all_links_list[[1]] <- d_home |>
+    select(links, is_mb, mb_url, other_url) |>
+    mutate(source_page = "home")
+
+  # Iterate through each MarineBON page
+  for (i in seq_len(nrow(d_home_mb))) { # i = 2
+    page <- d_home_mb$links[i]
+
+    message(sprintf("Processing page %d of %d: %s", i, nrow(d_home_mb), page))
+
+    # Try to retrieve links from this page
+    tryCatch(
+      {
+        d_page <- retrieve_links(ArchiveUrls = page, filter = FALSE) |>
+          mutate(
+            is_mb = str_detect(links, url),
+            mb_url = ifelse(
+              is_mb,
+              str_replace(links, glue("http://web.archive.org/web/[0-9]+/https://{url}"), ""),
+              NA_character_),
+            other_url = ifelse(
+              !is_mb,
+              str_replace(links, "http://web.archive.org/web/[0-9]+/", ""),
+              NA_character_))
+        all_links_list[[i + 1]] <- d_page
+
+        # Small delay to be polite to the server
+        Sys.sleep(1)
+      },
+      error = function(e) {
+        message(sprintf("  Error on page %d: %s", i, e$message))
+      }
+    )
+  }
+
+  # Combine all links and remove duplicates
+  d_all <- bind_rows(all_links_list) |>
+    distinct(links, .keep_all = TRUE) |>
+    arrange(is_mb, mb_url, other_url)
+
+  write_csv(d_all, all_csv)
+} else {
+  d_all <- read_csv(all_csv, show_col_types = F)
+}
+
+DT::datatable(
+  d_all,
+  extensions = 'Buttons',
+  options = list(
+    dom = 'Bfrtip',
+    buttons = list(
+      list(
+        extend = 'csv',
+        filename = 'marinebon_all_links'
+      )
+    ),
+    pageLength = 25,
+    scrollX = TRUE
+  ),
+  filter = 'top',
+  rownames = FALSE,
+  caption = "All links found across MarineBON.org website"
+)
+```
+
+- Total unique links found: `r nrow(d_all)`
+- MarineBON links: `r sum(d_all$is_mb)`
+- External links: `r sum(!d_all$is_mb)`
+
+## TODO: Look for mismatches in staging site
+
+```{r}
+#| label: check-staging
+
+url_stage <- "https://test.marinebon.org"
+
+
+```  
