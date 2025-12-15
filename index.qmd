@@ -31,6 +31,7 @@ dir.create(here("data"), showWarnings = FALSE, recursive = TRUE)
 # Define CSV filenames
 home_csv <- here("data", "marinebon_home_links.csv")
 all_csv <- here("data", "marinebon_all_links.csv")
+stage_csv <- here("data", "marinebon_stage_links.csv")
 ```
 
 ## Retrieve Latest Archive
@@ -41,7 +42,7 @@ all_csv <- here("data", "marinebon_all_links.csv")
 url <- "marinebon.org"
 home_last <- "http://web.archive.org/web/20250923145827/https://marinebon.org/"
 
-if (!exists("home_last"))  {
+if (!exists("home_last")) {
   date_beg <- "2025-01-01"
   date_end <- "2025-12-14"
 
@@ -55,7 +56,7 @@ if (!exists("home_last"))  {
 }
 ```
 
-Latest archive URL: `r home_last`
+Latest archive URL: <`r home_last`>
 
 ## Extract Links from Home Page
 
@@ -108,78 +109,155 @@ remove_anchors <- function(urls) {
   str_replace(urls, "#.*$", "")
 }
 
-if (!file.exists(all_csv)) {
+# Helper function to extract MarineBON path from archive URL
+extract_mb_path <- function(archive_urls) {
+  str_replace(
+    archive_urls,
+    "http://web.archive.org/web/[0-9]+/https://marinebon.org",
+    ""
+  )
+}
 
+if (!file.exists(all_csv)) {
   # Initialize tracking sets and lists
-  visited_urls <- character()  # Track visited archive URLs
-  to_visit <- character()      # Queue of URLs to visit
-  all_links_list <- list()
+  visited_paths <- character() # Track visited MarineBON paths (not full archive URLs)
+  to_visit <- character() # Queue of archive URLs to visit
+  list_pages <- list()
   link_counter <- 0
-  
+
   # Start with home page
   to_visit <- c(home_last)
-  
+
   while (length(to_visit) > 0) {
     # Get next URL to process
     current_url <- to_visit[1]
     to_visit <- to_visit[-1]
-    
-    # Skip if already visited
-    if (current_url %in% visited_urls) {
+
+    # Extract MarineBON path
+    current_path <- extract_mb_path(current_url)
+
+    # Skip if already visited this path
+    if (current_path %in% visited_paths) {
       next
     }
-    
-    # Mark as visited
-    visited_urls <- c(visited_urls, current_url)
+
+    # Mark path as visited
+    visited_paths <- c(visited_paths, current_path)
     link_counter <- link_counter + 1
-    
-    message(sprintf("Processing page %d: %s", link_counter, current_url))
-    
+
+    message(sprintf(
+      "Processing page %d (& %d to visit): %s",
+      link_counter,
+      length(to_visit),
+      current_url
+    ))
+
     # Try to retrieve links from this page
-    tryCatch(
-      {
-        d_page <- retrieve_links(ArchiveUrls = current_url, filter = FALSE) |>
-          mutate(
-            is_mb = str_detect(links, url),
-            mb_url = ifelse(
-              is_mb,
-              str_replace(links, glue("http://web.archive.org/web/[0-9]+/https://{url}"), ""),
-              NA_character_),
-            other_url = ifelse(
-              !is_mb,
-              str_replace(links, "http://web.archive.org/web/[0-9]+/", ""),
-              NA_character_),
-            source_page = current_url
-          )
-        
-        all_links_list[[link_counter]] <- d_page
-        
-        # Add new MarineBON URLs to visit queue (without anchors)
-        new_mb_links <- d_page |>
-          filter(is_mb) |>
-          pull(links) |>
-          remove_anchors() |>
-          unique()
-        
-        # Only add if not already visited or queued
-        new_to_visit <- setdiff(new_mb_links, c(visited_urls, to_visit))
-        to_visit <- c(to_visit, new_to_visit)
-        
-        message(sprintf("  Found %d links (%d new MarineBON pages to visit)", 
-                       nrow(d_page), length(new_to_visit)))
-        
-        # Small delay to be polite to the server
-        Sys.sleep(1)
-      },
-      error = function(e) {
-        message(sprintf("  Error: %s", e$message))
+    # current_url <- "http://web.archive.org/web/20250923145827/https://marinebon.org/us-mbon/great-lakes/" # bad 404 error
+    # current_url <- "http://web.archive.org/web/20250923145827/https://marinebon.org/presentations/" # good
+    # current_url <- "http://web.archive.org/web/20250408124428/https://marinebon.org/wp-content/uploads/2023/03/A.code_.of_.conduct_2023.Feb_.pdf" # bad empty data.frame <- retrieve_links()
+
+    # catch non-html suffix to current_path
+    rx_non_html_ext <- "\\.(pdf|jpg|jpeg|png|gif|svg|docx?|xlsx?|pptx?)$"
+    if (str_detect(current_path, rx_non_html_ext)) {
+      message(sprintf("  Not retrieving non-HTML page: %s", current_url))
+
+      list_pages[[link_counter]] <- tibble(
+        baseUrl = as.character(current_url),
+        links = NA_character_,
+        is_not_html = TRUE,
+        current_path = as.character(current_path)
+      )
+
+      next
+    }
+
+    d_page <- tryCatch(
+      retrieve_links(ArchiveUrls = current_url, filter = FALSE),
+      error = \(e) {
+        tibble(
+          baseUrl = as.character(current_url),
+          links = NA_character_,
+          error = as.character(e$message)
+        )
       }
+    ) |>
+      mutate(current_path = as.character(current_path))
+
+    if ("error" %in% names(d_page)) {
+      message(sprintf(
+        "  Error retrieving links from %s: %s",
+        current_url,
+        d_page$error[1]
+      ))
+
+      list_pages[[link_counter]] <- d_page
+
+      next
+    }
+
+    d_page <- d_page |>
+      mutate(
+        is_mb = str_detect(links, url),
+        mb_url = ifelse(
+          is_mb,
+          str_replace(
+            links,
+            glue("http://web.archive.org/web/[0-9]+/https://{url}"),
+            ""
+          ),
+          NA_character_
+        ),
+        other_url = ifelse(
+          !is_mb,
+          str_replace(links, "http://web.archive.org/web/[0-9]+/", ""),
+          NA_character_
+        )
+      )
+
+    # Add new MarineBON URLs to visit queue (without anchors)
+    new_mb_links <- d_page |>
+      filter(is_mb) |>
+      pull(links) |>
+      remove_anchors() |>
+      unique()
+
+    # Extract paths from new links
+    new_mb_paths <- extract_mb_path(new_mb_links)
+
+    # Only add if path not already visited or queued
+    already_queued_paths <- extract_mb_path(to_visit)
+    new_paths_to_visit <- setdiff(
+      new_mb_paths,
+      c(visited_paths, already_queued_paths)
     )
+
+    # Find the corresponding archive URLs for new paths
+    new_urls_to_visit <- new_mb_links[new_mb_paths %in% new_paths_to_visit]
+    to_visit <- c(to_visit, new_urls_to_visit)
+
+    message(sprintf(
+      "  Found %d links (%d new MarineBON pages to visit)",
+      nrow(d_page),
+      length(new_urls_to_visit)
+    ))
+
+    list_pages[[link_counter]] <- d_page
+
+    # Small delay to be polite to the server
+    Sys.sleep(0.001)
   }
-  
+
   # Combine all links
-  d_all_raw <- bind_rows(all_links_list)
-  
+  d_all_raw <- bind_rows(list_pages)
+
+  # Error in `bind_rows()`:
+  # ! Can't combine `..1$baseUrl` <character> and `..37$baseUrl` <integer>.
+  #   list_pages[[37]]
+  # A tibble: 0 × 6
+  # ℹ 6 variables: baseUrl <int>, links <???>, current_path <chr>, is_mb <lgl>, mb_url <lgl>,
+  #   other_url <lgl>
+
   # Remove duplicates based on URL without anchors
   d_all <- d_all_raw |>
     mutate(
@@ -189,9 +267,12 @@ if (!file.exists(all_csv)) {
     distinct(url_no_anchor, .keep_all = TRUE) |>
     arrange(is_mb, mb_url_no_anchor, other_url) |>
     select(-url_no_anchor, -mb_url_no_anchor)
-  
+
   message(sprintf("Total pages crawled: %d", link_counter))
-  message(sprintf("Total unique links (after removing anchor duplicates): %d", nrow(d_all)))
+  message(sprintf(
+    "Total unique links (after removing anchor duplicates): %d",
+    nrow(d_all)
+  ))
 
   write_csv(d_all, all_csv)
 } else {
@@ -219,8 +300,8 @@ DT::datatable(
 ```
 
 - Total unique links found: `r nrow(d_all)`
-- MarineBON links: `r sum(d_all$is_mb)`
-- External links: `r sum(!d_all$is_mb)`
+- MarineBON links: `r sum(d_all$is_mb, na.rm = TRUE)`
+- External links: `r sum(!d_all$is_mb, na.rm = TRUE)`
 
 ## Test Links on Staging Site
 
@@ -229,45 +310,90 @@ DT::datatable(
 
 url_stage <- "https://test.marinebon.org"
 
-# Extract MarineBON page paths
-d_stage <- d_all |>
-  filter(is_mb) |>
-  mutate(
-    page_path = str_remove(mb_url, "^/"),
-    page_path = str_remove(page_path, "#.*$"),  # Remove anchors
-    staging_url = glue("{url_stage}/{page_path}")
-  ) |>
-  distinct(page_path, .keep_all = TRUE)
 
-message(sprintf("Testing %d unique MarineBON pages on staging site...", nrow(d_stage)))
+if (!file.exists(stage_csv)) {
+  # Extract MarineBON page paths
+  d_stage <- d_all |>
+    filter(is_mb) |>
+    mutate(
+      page_path = str_remove(mb_url, "^/") |> URLdecode(),
+      page_path = str_remove(page_path, "#.*$"), # Remove anchors
+      staging_url = glue("{url_stage}/{page_path}")
+    ) |>
+    distinct(page_path, .keep_all = TRUE)
 
-# Test each URL on staging site
-d_stage <- d_stage |>
-  rowwise() |>
-  mutate(
-    staging_status = tryCatch(
-      {
-        resp <- httr::HEAD(staging_url, timeout(10))
-        as.character(httr::status_code(resp))
-      },
-      error = function(e) {
-        "error"
-      }
-    ),
-    staging_exists = staging_status == "200"
-  ) |>
-  ungroup()
+  message(sprintf(
+    "Testing %d unique MarineBON pages on staging site...",
+    nrow(d_stage)
+  ))
 
-# Add delay between requests
-Sys.sleep(0.5)
+  # Test each URL on staging site
+  d_stage <- d_stage |>
+    rowwise() |>
+    mutate(
+      staging_status = tryCatch(
+        {
+          resp <- httr::HEAD(staging_url, timeout(10))
+          as.character(httr::status_code(resp))
+        },
+        error = function(e) {
+          "error"
+        }
+      ),
+      staging_exists = staging_status == "200"
+    ) |>
+    ungroup()
+
+  write_csv(d_stage, stage_csv)
+} else {
+  d_stage <- read_csv(stage_csv, show_col_types = F)
+}
 
 # Summary of results
-staging_summary <- d_stage |>
-  count(staging_status, staging_exists) |>
-  arrange(desc(n))
+# staging_summary <- d_stage |>
+#   count(staging_status, staging_exists) |>
+#   arrange(desc(n))
+# message("\nStaging site test results:")
+# print(staging_summary)
+#  staging_status  staging_exists     n
+#   <chr>          <lgl>          <int>
+# 1 404            FALSE            160
+# 2 error          FALSE             14
+# 3 200            TRUE               3
 
-message("\nStaging site test results:")
-print(staging_summary)
+# Show pages that do exist on staging
+d_found <- d_stage |>
+  filter(staging_exists) |>
+  select(page_path, staging_url, staging_status) |>
+  arrange(page_path)
+
+if (nrow(d_found) > 0) {
+  # message(sprintf(
+  #   "\n%d pages found on staging site:",
+  #   nrow(d_found)
+  # ))
+
+  DT::datatable(
+    d_found,
+    extensions = 'Buttons',
+    options = list(
+      dom = 'Bfrtip',
+      buttons = list(
+        list(
+          extend = 'csv',
+          filename = 'marinebon_found_staging'
+        )
+      ),
+      pageLength = 25,
+      scrollX = TRUE
+    ),
+    filter = 'top',
+    rownames = FALSE,
+    caption = "Pages found on staging site"
+  )
+  # } else {
+  #   message("\nNo pages found on staging site!")
+}
 
 # Show pages that don't exist on staging
 d_missing <- d_stage |>
@@ -276,8 +402,11 @@ d_missing <- d_stage |>
   arrange(page_path)
 
 if (nrow(d_missing) > 0) {
-  message(sprintf("\n%d pages missing or erroring on staging site:", nrow(d_missing)))
-  
+  # message(sprintf(
+  #   "\n%d pages missing or erroring on staging site:",
+  #   nrow(d_missing)
+  # ))
+
   DT::datatable(
     d_missing,
     extensions = 'Buttons',
@@ -296,12 +425,10 @@ if (nrow(d_missing) > 0) {
     rownames = FALSE,
     caption = "Pages missing or erroring on staging site"
   )
-} else {
-  message("\nAll pages exist on staging site!")
+  # } else {
+  #   message("\nAll pages exist on staging site!")
 }
 ```
-
-### Staging Site Summary
 
 - Total unique pages tested: `r nrow(d_stage)`
 - Pages found (200): `r sum(d_stage$staging_status == "200", na.rm = TRUE)`
