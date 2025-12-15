@@ -1,6 +1,11 @@
 ---
 title: "MarineBON Archive Links"
-format: html
+format:
+  html:
+    toc: true
+    number-sections: true
+    code-fold: true
+    code-tools: true    
 ---
 
 ```{r}
@@ -16,7 +21,8 @@ librarian::shelf(
   readr,
   stringr,
   DT,
-  here
+  here,
+  httr
 )
 
 # Create data directory if it doesn't exist
@@ -92,35 +98,47 @@ DT::datatable(
 )
 ```
 
-## Iterate through website pages
+## Recursively Crawl Website
 
 ```{r}
 #| label: get-all-links
 
+# Helper function to remove anchor fragments from URLs
+remove_anchors <- function(urls) {
+  str_replace(urls, "#.*$", "")
+}
+
 if (!file.exists(all_csv)) {
 
-  d_home_mb <- d_home |>
-    filter(is_mb) |>
-    distinct(mb_url, .keep_all = TRUE)
-
-  # Initialize list to store all links
+  # Initialize tracking sets and lists
+  visited_urls <- character()  # Track visited archive URLs
+  to_visit <- character()      # Queue of URLs to visit
   all_links_list <- list()
-
-  # Add home page links
-  all_links_list[[1]] <- d_home |>
-    select(links, is_mb, mb_url, other_url) |>
-    mutate(source_page = "home")
-
-  # Iterate through each MarineBON page
-  for (i in seq_len(nrow(d_home_mb))) { # i = 2
-    page <- d_home_mb$links[i]
-
-    message(sprintf("Processing page %d of %d: %s", i, nrow(d_home_mb), page))
-
+  link_counter <- 0
+  
+  # Start with home page
+  to_visit <- c(home_last)
+  
+  while (length(to_visit) > 0) {
+    # Get next URL to process
+    current_url <- to_visit[1]
+    to_visit <- to_visit[-1]
+    
+    # Skip if already visited
+    if (current_url %in% visited_urls) {
+      next
+    }
+    
+    # Mark as visited
+    visited_urls <- c(visited_urls, current_url)
+    link_counter <- link_counter + 1
+    
+    message(sprintf("Processing page %d: %s", link_counter, current_url))
+    
     # Try to retrieve links from this page
     tryCatch(
       {
-        d_page <- retrieve_links(ArchiveUrls = page, filter = FALSE) |>
+        d_page <- retrieve_links(ArchiveUrls = current_url, filter = FALSE) |>
           mutate(
             is_mb = str_detect(links, url),
             mb_url = ifelse(
@@ -130,22 +148,50 @@ if (!file.exists(all_csv)) {
             other_url = ifelse(
               !is_mb,
               str_replace(links, "http://web.archive.org/web/[0-9]+/", ""),
-              NA_character_))
-        all_links_list[[i + 1]] <- d_page
-
+              NA_character_),
+            source_page = current_url
+          )
+        
+        all_links_list[[link_counter]] <- d_page
+        
+        # Add new MarineBON URLs to visit queue (without anchors)
+        new_mb_links <- d_page |>
+          filter(is_mb) |>
+          pull(links) |>
+          remove_anchors() |>
+          unique()
+        
+        # Only add if not already visited or queued
+        new_to_visit <- setdiff(new_mb_links, c(visited_urls, to_visit))
+        to_visit <- c(to_visit, new_to_visit)
+        
+        message(sprintf("  Found %d links (%d new MarineBON pages to visit)", 
+                       nrow(d_page), length(new_to_visit)))
+        
         # Small delay to be polite to the server
         Sys.sleep(1)
       },
       error = function(e) {
-        message(sprintf("  Error on page %d: %s", i, e$message))
+        message(sprintf("  Error: %s", e$message))
       }
     )
   }
-
-  # Combine all links and remove duplicates
-  d_all <- bind_rows(all_links_list) |>
-    distinct(links, .keep_all = TRUE) |>
-    arrange(is_mb, mb_url, other_url)
+  
+  # Combine all links
+  d_all_raw <- bind_rows(all_links_list)
+  
+  # Remove duplicates based on URL without anchors
+  d_all <- d_all_raw |>
+    mutate(
+      url_no_anchor = remove_anchors(links),
+      mb_url_no_anchor = remove_anchors(mb_url)
+    ) |>
+    distinct(url_no_anchor, .keep_all = TRUE) |>
+    arrange(is_mb, mb_url_no_anchor, other_url) |>
+    select(-url_no_anchor, -mb_url_no_anchor)
+  
+  message(sprintf("Total pages crawled: %d", link_counter))
+  message(sprintf("Total unique links (after removing anchor duplicates): %d", nrow(d_all)))
 
   write_csv(d_all, all_csv)
 } else {
@@ -176,12 +222,88 @@ DT::datatable(
 - MarineBON links: `r sum(d_all$is_mb)`
 - External links: `r sum(!d_all$is_mb)`
 
-## TODO: Look for mismatches in staging site
+## Test Links on Staging Site
 
 ```{r}
 #| label: check-staging
 
 url_stage <- "https://test.marinebon.org"
 
+# Extract MarineBON page paths
+d_stage <- d_all |>
+  filter(is_mb) |>
+  mutate(
+    page_path = str_remove(mb_url, "^/"),
+    page_path = str_remove(page_path, "#.*$"),  # Remove anchors
+    staging_url = glue("{url_stage}/{page_path}")
+  ) |>
+  distinct(page_path, .keep_all = TRUE)
 
-```  
+message(sprintf("Testing %d unique MarineBON pages on staging site...", nrow(d_stage)))
+
+# Test each URL on staging site
+d_stage <- d_stage |>
+  rowwise() |>
+  mutate(
+    staging_status = tryCatch(
+      {
+        resp <- httr::HEAD(staging_url, timeout(10))
+        as.character(httr::status_code(resp))
+      },
+      error = function(e) {
+        "error"
+      }
+    ),
+    staging_exists = staging_status == "200"
+  ) |>
+  ungroup()
+
+# Add delay between requests
+Sys.sleep(0.5)
+
+# Summary of results
+staging_summary <- d_stage |>
+  count(staging_status, staging_exists) |>
+  arrange(desc(n))
+
+message("\nStaging site test results:")
+print(staging_summary)
+
+# Show pages that don't exist on staging
+d_missing <- d_stage |>
+  filter(!staging_exists) |>
+  select(page_path, staging_url, staging_status) |>
+  arrange(page_path)
+
+if (nrow(d_missing) > 0) {
+  message(sprintf("\n%d pages missing or erroring on staging site:", nrow(d_missing)))
+  
+  DT::datatable(
+    d_missing,
+    extensions = 'Buttons',
+    options = list(
+      dom = 'Bfrtip',
+      buttons = list(
+        list(
+          extend = 'csv',
+          filename = 'marinebon_missing_staging'
+        )
+      ),
+      pageLength = 25,
+      scrollX = TRUE
+    ),
+    filter = 'top',
+    rownames = FALSE,
+    caption = "Pages missing or erroring on staging site"
+  )
+} else {
+  message("\nAll pages exist on staging site!")
+}
+```
+
+### Staging Site Summary
+
+- Total unique pages tested: `r nrow(d_stage)`
+- Pages found (200): `r sum(d_stage$staging_status == "200", na.rm = TRUE)`
+- Pages missing (404): `r sum(d_stage$staging_status == "404", na.rm = TRUE)`
+- Pages with errors: `r sum(!d_stage$staging_exists & d_stage$staging_status != "404", na.rm = TRUE)`  
